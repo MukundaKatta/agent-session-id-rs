@@ -1,0 +1,12 @@
+[package]
+name = "agent-session-id"
+version = "0.1.0"
+edition = "2021"
+description = "Generate and track session IDs for LLM agent conversations"
+license = "MIT"
+repository = "https://github.com/MukundaKatta/agent-session-id-rs"
+keywords = ["llm", "agent", "session", "id", "tracking"]
+categories = ["development-tools"]
+exclude = ["target/*", ".github/*", "*.log"]
+
+[dependencies]
