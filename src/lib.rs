@@ -1,21 +1,40 @@
 /*!
-agent-session-id: generate and track session IDs for LLM conversations.
+`agent-session-id`: generate and track session IDs for LLM agent conversations.
+
+This crate is a small, zero-dependency helper for assigning stable identifiers
+to LLM/agent conversations, counting turns within a session, attaching
+lightweight tags, and keeping a registry of active sessions.
+
+# Quick start
 
 ```rust
 use agent_session_id::Session;
 
-let s = Session::new();
+let mut s = Session::new();
 assert!(!s.id().is_empty());
 assert_eq!(s.turn_count(), 0);
+
+s.next_turn();
+assert!(s.is_active());
 ```
 */
 
-use std::sync::atomic::{AtomicU64, Ordering};
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Number of hexadecimal characters in an id produced by [`new_session_id`].
+pub const SESSION_ID_LEN: usize = 32;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Generate a pseudo-random u64 using xorshift64.
+/// Apply one round of the `xorshift64` pseudo-random transform.
+///
+/// `xorshift64` is undefined for a zero state (it maps `0` to `0`), so callers
+/// must never feed it a zero seed. The mixing performed in [`new_session_id`]
+/// guarantees a non-zero input.
 fn xorshift64(state: u64) -> u64 {
     let mut x = state;
     x ^= x << 13;
@@ -24,17 +43,37 @@ fn xorshift64(state: u64) -> u64 {
     x
 }
 
-/// Generate a new unique hex session ID.
+/// Generate a new, unique 32-character hexadecimal session ID.
+///
+/// IDs are derived from a process-wide atomic counter mixed through an
+/// `xorshift64` generator, so successive calls return distinct values without
+/// any external randomness source. The returned string is always
+/// [`SESSION_ID_LEN`] characters long.
+///
+/// # Examples
+///
+/// ```
+/// use agent_session_id::{new_session_id, SESSION_ID_LEN};
+///
+/// let id = new_session_id();
+/// assert_eq!(id.len(), SESSION_ID_LEN);
+/// assert_ne!(new_session_id(), new_session_id());
+/// ```
 pub fn new_session_id() -> String {
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Mix counter with some fixed constants to get variability
-    let a = xorshift64(counter.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+    // Mix the counter with fixed constants so the input is never zero and the
+    // output looks well distributed.
+    let a = xorshift64(
+        counter
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407),
+    );
     let b = xorshift64(a ^ 0xdeadbeef_cafebabe);
     format!("{:016x}{:016x}", a, b)
 }
 
-/// A conversation session with an ID, turn counter, and optional metadata.
-#[derive(Debug, Clone)]
+/// A conversation session with an ID, a turn counter, and optional tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     id: String,
     turn_count: usize,
@@ -42,38 +81,98 @@ pub struct Session {
 }
 
 impl Session {
-    /// Create a new session with a generated ID.
+    /// Create a new session with a freshly generated ID.
     pub fn new() -> Self {
-        Self { id: new_session_id(), turn_count: 0, tags: Vec::new() }
+        Self {
+            id: new_session_id(),
+            turn_count: 0,
+            tags: Vec::new(),
+        }
     }
 
-    /// Create a session with a specific ID.
+    /// Create a session that reuses a specific, caller-supplied ID.
+    ///
+    /// This is useful when resuming a session whose ID was persisted
+    /// elsewhere.
     pub fn with_id(id: &str) -> Self {
-        Self { id: id.to_string(), turn_count: 0, tags: Vec::new() }
+        Self {
+            id: id.to_string(),
+            turn_count: 0,
+            tags: Vec::new(),
+        }
     }
 
-    pub fn id(&self) -> &str { &self.id }
-    pub fn turn_count(&self) -> usize { self.turn_count }
+    /// Return this session's ID.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
 
-    /// Increment the turn counter.
+    /// Return the number of turns recorded so far.
+    pub fn turn_count(&self) -> usize {
+        self.turn_count
+    }
+
+    /// Increment the turn counter and return the new value.
     pub fn next_turn(&mut self) -> usize {
         self.turn_count += 1;
         self.turn_count
     }
 
-    /// Add a tag.
-    pub fn tag(&mut self, t: &str) { self.tags.push(t.to_string()); }
+    /// Attach a tag to the session.
+    ///
+    /// Tags behave as a set: adding a tag that is already present is a no-op.
+    /// Returns `true` if the tag was newly added and `false` if it was already
+    /// present.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use agent_session_id::Session;
+    ///
+    /// let mut s = Session::new();
+    /// assert!(s.tag("debug"));
+    /// assert!(!s.tag("debug")); // duplicate, not added again
+    /// assert_eq!(s.tags().len(), 1);
+    /// ```
+    pub fn tag(&mut self, t: &str) -> bool {
+        if self.has_tag(t) {
+            false
+        } else {
+            self.tags.push(t.to_string());
+            true
+        }
+    }
 
-    pub fn tags(&self) -> &[String] { &self.tags }
+    /// Remove a tag, returning `true` if it was present.
+    pub fn remove_tag(&mut self, t: &str) -> bool {
+        if let Some(pos) = self.tags.iter().position(|x| x == t) {
+            self.tags.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
 
-    pub fn has_tag(&self, t: &str) -> bool { self.tags.iter().any(|x| x == t) }
+    /// Return the session's tags in insertion order.
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
 
-    /// True if at least one turn has happened.
-    pub fn is_active(&self) -> bool { self.turn_count > 0 }
+    /// Return `true` if the session carries the given tag.
+    pub fn has_tag(&self, t: &str) -> bool {
+        self.tags.iter().any(|x| x == t)
+    }
+
+    /// Return `true` once at least one turn has happened.
+    pub fn is_active(&self) -> bool {
+        self.turn_count > 0
+    }
 }
 
 impl Default for Session {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Display for Session {
@@ -82,33 +181,79 @@ impl fmt::Display for Session {
     }
 }
 
-/// A registry of active sessions.
-#[derive(Default)]
+/// An in-memory registry of active [`Session`]s keyed by ID.
+#[derive(Debug, Default)]
 pub struct SessionRegistry {
     sessions: std::collections::HashMap<String, Session>,
 }
 
 impl SessionRegistry {
-    pub fn new() -> Self { Self::default() }
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-    /// Create and register a new session.
+    /// Create a new session, register it, and return a reference to it.
     pub fn create(&mut self) -> &Session {
         let s = Session::new();
         let id = s.id().to_string();
-        self.sessions.insert(id.clone(), s);
-        self.sessions.get(&id).unwrap()
+        self.sessions.entry(id.clone()).or_insert(s);
+        // The entry was just inserted, so this lookup always succeeds.
+        self.sessions
+            .get(&id)
+            .expect("session was just inserted into the registry")
     }
 
-    pub fn get(&self, id: &str) -> Option<&Session> { self.sessions.get(id) }
-    pub fn get_mut(&mut self, id: &str) -> Option<&mut Session> { self.sessions.get_mut(id) }
+    /// Insert (or replace) a session built elsewhere, returning the previous
+    /// session registered under the same ID, if any.
+    pub fn insert(&mut self, session: Session) -> Option<Session> {
+        self.sessions.insert(session.id().to_string(), session)
+    }
 
-    pub fn remove(&mut self, id: &str) -> Option<Session> { self.sessions.remove(id) }
-    pub fn len(&self) -> usize { self.sessions.len() }
-    pub fn is_empty(&self) -> bool { self.sessions.is_empty() }
+    /// Return a shared reference to the session with the given ID.
+    pub fn get(&self, id: &str) -> Option<&Session> {
+        self.sessions.get(id)
+    }
 
+    /// Return a mutable reference to the session with the given ID.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Session> {
+        self.sessions.get_mut(id)
+    }
+
+    /// Return `true` if a session with the given ID is registered.
+    pub fn contains(&self, id: &str) -> bool {
+        self.sessions.contains_key(id)
+    }
+
+    /// Remove and return the session with the given ID, if present.
+    pub fn remove(&mut self, id: &str) -> Option<Session> {
+        self.sessions.remove(id)
+    }
+
+    /// Remove every session from the registry.
+    pub fn clear(&mut self) {
+        self.sessions.clear();
+    }
+
+    /// Return the number of registered sessions.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Return `true` if no sessions are registered.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// Iterate over the registered sessions in unspecified order.
+    pub fn iter(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.values()
+    }
+
+    /// Return all registered session IDs, sorted lexicographically.
     pub fn all_ids(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.sessions.keys().map(|s| s.as_str()).collect();
-        v.sort();
+        v.sort_unstable();
         v
     }
 }
@@ -163,6 +308,23 @@ mod tests {
     }
 
     #[test]
+    fn tag_is_idempotent() {
+        let mut s = Session::new();
+        assert!(s.tag("debug"));
+        assert!(!s.tag("debug"));
+        assert_eq!(s.tags().len(), 1);
+    }
+
+    #[test]
+    fn remove_tag() {
+        let mut s = Session::new();
+        s.tag("debug");
+        assert!(s.remove_tag("debug"));
+        assert!(!s.remove_tag("debug"));
+        assert!(!s.has_tag("debug"));
+    }
+
+    #[test]
     fn with_id() {
         let s = Session::with_id("my-session-123");
         assert_eq!(s.id(), "my-session-123");
@@ -181,6 +343,7 @@ mod tests {
         let mut reg = SessionRegistry::new();
         let id = reg.create().id().to_string();
         assert!(reg.get(&id).is_some());
+        assert!(reg.contains(&id));
     }
 
     #[test]
@@ -209,9 +372,37 @@ mod tests {
     }
 
     #[test]
+    fn registry_insert_and_clear() {
+        let mut reg = SessionRegistry::new();
+        let s = Session::with_id("known");
+        assert!(reg.insert(s).is_none());
+        assert!(reg.contains("known"));
+
+        // Inserting again under the same id returns the previous session.
+        let prev = reg.insert(Session::with_id("known"));
+        assert_eq!(prev.unwrap().id(), "known");
+
+        reg.clear();
+        assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn registry_iter_counts_all() {
+        let mut reg = SessionRegistry::new();
+        reg.create();
+        reg.create();
+        assert_eq!(reg.iter().count(), 2);
+    }
+
+    #[test]
     fn new_session_id_unique() {
         let ids: Vec<String> = (0..10).map(|_| new_session_id()).collect();
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), 10);
+    }
+
+    #[test]
+    fn new_session_id_has_expected_length() {
+        assert_eq!(new_session_id().len(), SESSION_ID_LEN);
     }
 }
